@@ -25,6 +25,9 @@ import java.util.concurrent.TimeoutException;
 
 /** Admission and resource transfer for source work that may outlive its waiting caller. */
 final class SourceWork {
+    /** Most time a caller waits for active source work to release an admission slot. */
+    private static final long ADMISSION_WAIT_MS = 5_000;
+
     interface Work<T> { T run() throws IOException; }
     interface Dispose<T> { void close(T value) throws IOException; }
 
@@ -35,7 +38,14 @@ final class SourceWork {
         final long end = Math.min(SystemClock.uptimeMillis() + timeout,
                 bound == 0 ? Long.MAX_VALUE : bound);
         if (end <= SystemClock.uptimeMillis()) throw unavailable("source deadline expired", null);
-        final SourceBudget.Ticket ticket = budget.reserve(principal, bytes);
+        final long admissionEnd = Math.min(end, SystemClock.uptimeMillis() + ADMISSION_WAIT_MS);
+        final SourceBudget.Ticket ticket;
+        try {
+            ticket = budget.acquire(principal, bytes, admissionEnd, VmDecode::checkBoundCancellation);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw unavailable("source wait interrupted", e);
+        }
         if (ticket == null) throw unavailable("source admission full", null);
         final CompletableFuture<T> result = new CompletableFuture<>();
         try {
