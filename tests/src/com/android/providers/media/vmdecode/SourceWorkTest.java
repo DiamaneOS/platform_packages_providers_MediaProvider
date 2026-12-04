@@ -68,4 +68,34 @@ public class SourceWorkTest {
             pool.shutdown();
         }
     }
+
+    @Test
+    public void concurrentCallersWaitForActiveSourceToRelease() throws Exception {
+        final ThreadPoolExecutor pool = new ThreadPoolExecutor(0, 4, 1, TimeUnit.SECONDS,
+                new SynchronousQueue<>());
+        final ExecutorService callers = Executors.newFixedThreadPool(4);
+        final SourceBudget budget = new SourceBudget();
+        final long fullUserBytes = 64L * 1024 * 1024;
+        try {
+            final java.util.List<Future<Integer>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                final int id = i;
+                futures.add(callers.submit(() -> SourceWork.call(pool, budget, "app",
+                        fullUserBytes, 2000, () -> {
+                            try {
+                                Thread.sleep(25);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return id;
+                        }, value -> {})));
+            }
+            for (int i = 0; i < 4; i++) {
+                assertEquals(Integer.valueOf(i), futures.get(i).get(5, TimeUnit.SECONDS));
+            }
+        } finally {
+            callers.shutdownNow();
+            pool.shutdown();
+        }
+    }
 }

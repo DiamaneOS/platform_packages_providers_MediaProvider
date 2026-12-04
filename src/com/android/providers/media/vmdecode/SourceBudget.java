@@ -15,6 +15,7 @@
  */
 package com.android.providers.media.vmdecode;
 
+import android.os.SystemClock;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -45,6 +46,28 @@ final class SourceBudget {
         return new Ticket(key, bytes);
     }
 
+    /**
+     * Reserves admission, waiting up to {@code deadlineMillis} (uptime millis) for active work to
+     * release capacity while checking {@code checkCancel} on each wake. Returns null when the
+     * request can never fit or the deadline expires.
+     */
+    Ticket acquire(String principal, long bytes, long deadlineMillis, Runnable checkCancel)
+            throws InterruptedException {
+        if (bytes < 0 || bytes > USER_BYTES || bytes > GLOBAL_BYTES) {
+            return null;
+        }
+        while (true) {
+            if (checkCancel != null) checkCancel.run();
+            synchronized (this) {
+                final Ticket ticket = reserve(principal, bytes);
+                if (ticket != null) return ticket;
+                final long left = deadlineMillis - SystemClock.uptimeMillis();
+                if (left <= 0) return null;
+                wait(Math.min(left, 50));
+            }
+        }
+    }
+
     final class Ticket implements AutoCloseable {
         private final String mPrincipal;
         private final long mReserved;
@@ -65,6 +88,7 @@ final class SourceBudget {
                 else state[1] -= mReserved;
                 --mCount;
                 mBytes -= mReserved;
+                SourceBudget.this.notifyAll();
             }
         }
     }
