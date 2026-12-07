@@ -52,6 +52,25 @@ public class VmMediaRowsTest {
             assertEquals(14, source.user);
         }
     }
+    @Test public void aVolumeThatWentAwayIsAMissingFile() {
+        // A thumbnail invalidation can run after the card's volume is detached. MediaProvider then refuses the
+        // row query, and that must reach the caller as a checked missing file, never as a runtime exception.
+        final VmVolumeMissingException missing = assertThrows(VmVolumeMissingException.class,
+                () -> VmMediaRows.row((uri, projection, args, signal) -> {
+                    throw new IllegalArgumentException("Volume 6b1e-753f not found");
+                }, Uri.parse("content://media/6b1e-753f/file/7"), null));
+        assertEquals("6b1e-753f", missing.volume);
+        assertEquals("Volume 6b1e-753f not found", missing.getMessage());
+        assertTrue(missing.getCause() instanceof IllegalArgumentException);
+    }
+    @Test public void anyRefusedRowQueryIsAMissingFile() {
+        final java.io.FileNotFoundException refused = assertThrows(java.io.FileNotFoundException.class,
+                () -> VmMediaRows.row((uri, projection, args, signal) -> {
+                    throw new IllegalArgumentException("Unknown URL");
+                }, Uri.parse("content://media/external/file/7"), null));
+        assertFalse(refused instanceof VmVolumeMissingException);
+        assertTrue(refused.getCause() instanceof IllegalArgumentException);
+    }
     @Test public void identityIsRestoredWhenTheRowQueryFails() {
         final java.util.concurrent.atomic.AtomicInteger identity =
                 new java.util.concurrent.atomic.AtomicInteger(7);

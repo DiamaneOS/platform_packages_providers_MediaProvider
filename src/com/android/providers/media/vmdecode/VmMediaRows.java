@@ -193,7 +193,18 @@ public final class VmMediaRows {
         if (includeDetached) {
             arguments.putBoolean(MediaStore.QUERY_ARG_INCLUDE_RECENTLY_UNMOUNTED_VOLUMES, true);
         }
-        try (Cursor cursor = query.run(collection, PROJECTION, arguments, signal)) {
+        final Cursor rows;
+        try {
+            rows = query.run(collection, PROJECTION, arguments, signal);
+        } catch (IllegalArgumentException refused) {
+            // MediaProvider refuses a volume that is no longer attached. Upstream's thumbnail path reports this as
+            // a missing file, so a late thumbnail invalidation after the card goes away cannot end the process.
+            if (("Volume " + volume + " not found").equals(refused.getMessage())) {
+                throw new VmVolumeMissingException(volume, refused);
+            }
+            throw (FileNotFoundException) new FileNotFoundException("Media row query refused").initCause(refused);
+        }
+        try (Cursor cursor = rows) {
             if (cursor == null) throw new VmDecodeUnavailableException("Media row query unavailable");
             if (session != ThumbnailCacheFiles.session(session.external)) {
                 throw new VmDecodeUnavailableException("Thumbnail row crossed a database reopen");
@@ -242,16 +253,16 @@ public final class VmMediaRows {
         boolean retained = false;
         try {
             source = row(query, uri, null);
-        } catch (VmMediaGoneException | IllegalArgumentException failure) {
+        } catch (VmMediaGoneException | VmVolumeMissingException failure) {
             // Only the initial authorized image or video lookup can reuse a detached row.
             if (attempt == null || attempt.source != null || !Objects.equals(attempt.target, uri)
                     || !("Pictures".equals(directory) || "Movies".equals(directory))) throw failure;
             final String volume = MediaStore.getVolumeName(uri);
             if (MediaStore.VOLUME_INTERNAL.equals(volume)
                     || MediaStore.VOLUME_EXTERNAL_PRIMARY.equals(volume)) throw failure;
-            if (failure instanceof IllegalArgumentException
+            if (failure instanceof VmVolumeMissingException
                     && (MediaStore.VOLUME_EXTERNAL.equals(volume)
-                    || !("Volume " + volume + " not found").equals(failure.getMessage()))) throw failure;
+                    || !volume.equals(((VmVolumeMissingException) failure).volume))) throw failure;
             attempt.gone = false;
             // The provider's compat state enables retained rows for this already authorized open.
             final long caller = Binder.clearCallingIdentity();
