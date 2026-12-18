@@ -51,6 +51,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <condition_variable>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -414,6 +415,12 @@ struct fuse {
     // LevelDb Connection Map
     std::map<std::string, leveldb::DB*> level_db_connection_map;
     std::recursive_mutex level_db_mutex;
+
+    // Dentry invalidations run on threads of their own (fuse_inval_async) and use the session,
+    // which therefore ends only once none of them runs.
+    std::mutex inval_mutex;
+    std::condition_variable inval_done;
+    int inval_running = 0;
 };
 
 struct OpenInfo {
@@ -512,6 +519,24 @@ static void fuse_inval(fuse_session* se, fuse_ino_t parent_ino, fuse_ino_t child
         // be cached attributes, so attempt to invalidate those by invalidating the inode
         fuse_lowlevel_notify_inval_inode(se, child_ino, 0, 0);
     }
+}
+
+// fuse_inval on a thread of its own: from a FUSE request, or from a caller a FUSE request waits
+// for, the kernel would deadlock. ~FuseDaemon waits for these threads before it ends the session
+// they use.
+static void fuse_inval_async(struct fuse* fuse, fuse_ino_t parent_ino, fuse_ino_t child_ino,
+                             const string& child_name, const string& path) {
+    {
+        std::lock_guard<std::mutex> guard(fuse->inval_mutex);
+        fuse->inval_running++;
+    }
+    std::thread([=]() {
+        fuse_inval(fuse->se, parent_ino, child_ino, child_name, path);
+        std::lock_guard<std::mutex> guard(fuse->inval_mutex);
+        if (--fuse->inval_running == 0) {
+            fuse->inval_done.notify_all();
+        }
+    }).detach();
 }
 
 static double get_entry_timeout(const string& path, bool should_inval, struct fuse* fuse) {
@@ -670,8 +695,7 @@ static node* make_node_entry(fuse_req_t req, node* parent, const string& name,
             const fuse_ino_t parent_ino = fuse->ToInode(parent);
             const fuse_ino_t child_ino = fuse->ToInode(node);
             const std::string& node_name = node->GetName();
-            std::thread t([=]() { fuse_inval(fuse->se, parent_ino, child_ino, node_name, path); });
-            t.detach();
+            fuse_inval_async(fuse, parent_ino, child_ino, node_name, path);
             // Update the name after |node_name| reference above has been captured in lambda
             // This avoids invalidating the node again on subsequent accesses with |name|
             node->SetName(name);
@@ -2589,8 +2613,7 @@ void FuseDaemon::InvalidateFuseDentryCache(const std::string& path) {
         }
 
         if (!name.empty()) {
-            std::thread t([=]() { fuse_inval(fuse->se, parent, child, name, path); });
-            t.detach();
+            fuse_inval_async(fuse.get(), parent, child, name, path);
         }
     } else {
         LOG(WARNING) << "FUSE daemon is inactive. Cannot invalidate dentry";
@@ -2615,8 +2638,7 @@ void FuseDaemon::MarkPathAsDeletedAndInvalidateFuseDentry(const std::string& pat
         }
 
         if (!name.empty()) {
-            std::thread t([=]() { fuse_inval(fuse->se, parent, child, name, path); });
-            t.detach();
+            fuse_inval_async(fuse.get(), parent, child, name, path);
         }
     } else {
         LOG(WARNING) <<
@@ -2634,6 +2656,13 @@ FuseDaemon::~FuseDaemon() {
     // The session ends here and not when Start() returns. JNI calls can still reach this object
     // after Start() returns, until the Java daemon deletes it, and pf_destroy frees the node tree
     // and the leveldb connections those calls use.
+    {
+        // Dentry invalidations that still run use the session (fuse_inval_async). No new one
+        // starts: the JNI calls start them only while the session runs, and the session's own
+        // threads ended with Start().
+        std::unique_lock<std::mutex> lock(fuse->inval_mutex);
+        fuse->inval_done.wait(lock, [this] { return fuse->inval_running == 0; });
+    }
     if (fuse->se) {
         fuse_session_destroy(fuse->se);
         LOG(INFO) << "Ended fuse";
