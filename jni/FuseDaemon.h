@@ -35,7 +35,7 @@ class FuseDaemon final {
   public:
     FuseDaemon(JNIEnv* env, jobject mediaProvider);
 
-    ~FuseDaemon() = default;
+    ~FuseDaemon();
 
     /**
      * Start the FUSE daemon loop that will handle filesystem calls.
@@ -159,7 +159,9 @@ class FuseDaemon final {
     void operator=(const FuseDaemon&) = delete;
     MediaProviderWrapper mp;
     std::atomic_bool active;
-    struct ::fuse* fuse;
+    // State of the mount, kept until this object is deleted and not only while Start() runs:
+    // JNI calls can still reach it after the mount ends, until the Java daemon deletes this object.
+    std::unique_ptr<struct ::fuse> fuse;
 };
 
 }  // namespace fuse
