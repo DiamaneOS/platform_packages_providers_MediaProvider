@@ -267,6 +267,7 @@ struct fuse {
         : path(_path),
           tracker(mediaprovider::fuse::NodeTracker(&lock)),
           root(node::CreateRoot(_path, &lock, _ino, &tracker)),
+          se(nullptr),
           uncached_mode(_uncached_mode),
           mp(0),
           zero_addr(0),
@@ -2626,6 +2627,22 @@ void FuseDaemon::MarkPathAsDeletedAndInvalidateFuseDentry(const std::string& pat
 FuseDaemon::FuseDaemon(JNIEnv* env, jobject mediaProvider) : mp(env, mediaProvider),
                                                              active(false), fuse(nullptr) {}
 
+FuseDaemon::~FuseDaemon() {
+    if (!fuse) {
+        return;
+    }
+    // The session ends here and not when Start() returns. JNI calls can still reach this object
+    // after Start() returns, until the Java daemon deletes it, and pf_destroy frees the node tree
+    // and the leveldb connections those calls use.
+    if (fuse->se) {
+        fuse_session_destroy(fuse->se);
+        LOG(INFO) << "Ended fuse";
+    }
+    if (fuse->zero_addr && munmap(fuse->zero_addr, MAX_READ_SIZE)) {
+        PLOG(ERROR) << "munmap failed!";
+    }
+}
+
 bool FuseDaemon::IsStarted() const {
     return active.load(std::memory_order_acquire);
 }
@@ -2711,21 +2728,18 @@ void FuseDaemon::Start(android::base::unique_fd fd, const std::string& path,
         LOG(INFO) << "Not using FUSE BPF";
     }
 
-    struct fuse fuse_default(path, stat.st_ino, uncached_mode, bpf_enabled,
-                             enable_parallel_fuse_dir_ops, std::move(bpf_fd),
-                             supported_transcoding_relative_paths,
-                             supported_uncached_relative_paths);
-    fuse_default.mp = &mp;
-    // fuse_default is stack allocated, but it's safe to save it as an instance variable because
-    // this method blocks and FuseDaemon#active tells if we are currently blocking
-    fuse = &fuse_default;
+    fuse = std::make_unique<struct ::fuse>(path, stat.st_ino, uncached_mode, bpf_enabled,
+                                           enable_parallel_fuse_dir_ops, std::move(bpf_fd),
+                                           supported_transcoding_relative_paths,
+                                           supported_uncached_relative_paths);
+    fuse->mp = &mp;
 
     // Used by pf_read: redacted ranges are represented by zeroized ranges of bytes,
     // so we mmap the maximum length of redacted ranges in the beginning and save memory allocations
     // on each read.
-    fuse_default.zero_addr = static_cast<char*>(mmap(
+    fuse->zero_addr = static_cast<char*>(mmap(
             NULL, MAX_READ_SIZE, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, /*fd*/ -1, /*off*/ 0));
-    if (fuse_default.zero_addr == MAP_FAILED) {
+    if (fuse->zero_addr == MAP_FAILED) {
         LOG(FATAL) << "mmap failed - could not start fuse! errno = " << errno;
     }
 
@@ -2745,13 +2759,13 @@ void FuseDaemon::Start(android::base::unique_fd fd, const std::string& path,
     }
 
     struct fuse_session
-            * se = fuse_session_new(&args, &ops, sizeof(ops), &fuse_default);
+            * se = fuse_session_new(&args, &ops, sizeof(ops), fuse.get());
     if (!se) {
         PLOG(ERROR) << "Failed to create session ";
         return;
     }
-    fuse_default.se = se;
-    fuse_default.active = &active;
+    fuse->se = se;
+    fuse->active = &active;
     se->fd = fd.release();  // libfuse owns the FD now
     se->mountpoint = strdup(path.c_str());
 
@@ -2774,13 +2788,8 @@ void FuseDaemon::Start(android::base::unique_fd fd, const std::string& path,
     fuse->active->store(false, std::memory_order_release);
     LOG(INFO) << "Ending fuse...";
 
-    if (munmap(fuse_default.zero_addr, MAX_READ_SIZE)) {
-        PLOG(ERROR) << "munmap failed!";
-    }
-
     fuse_opt_free_args(&args);
-    fuse_session_destroy(se);
-    LOG(INFO) << "Ended fuse";
+    // The session is destroyed with this object (~FuseDaemon).
     return;
 }
 
